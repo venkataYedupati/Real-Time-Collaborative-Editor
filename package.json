@@ -1,0 +1,22 @@
+{
+  "name": "collab-editor",
+  "private": true,
+  "version": "1.0.0",
+  "description": "Google Docs-like real-time collaborative editor using Yjs, WebSockets, Redis, PostgreSQL, and React.",
+  "workspaces": [
+    "server",
+    "client"
+  ],
+  "scripts": {
+    "build": "npm run build -w server && npm run build -w client",
+    "dev": "concurrently \"npm run dev -w server\" \"npm run dev -w client\"",
+    "test": "npm run test -w server && npm run test -w client",
+    "lint": "npm run typecheck -w server && npm run typecheck -w client"
+  },
+  "devDependencies": {
+    "concurrently": "^9.1.2"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}
