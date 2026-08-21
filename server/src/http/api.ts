@@ -139,12 +139,20 @@ export async function handleApiRequest(
         sendError(res, 400, "Refresh token is required");
         return;
       }
-      const user = await db.consumeRefreshToken(body.refreshToken);
-      if (!user) {
+      const result = await db.consumeRefreshToken(body.refreshToken);
+      if (!result) {
         sendError(res, 401, "Invalid refresh token");
         return;
       }
-      sendJson(res, 200, await tokenResponse(db, user));
+      if (result.compromised) {
+        // A previously-rotated token was replayed — all sessions for this user
+        // have been revoked. Return 401 so both the attacker and the legitimate
+        // client are forced to log in again with their password.
+        console.warn(`Refresh token reuse detected for user ${result.userId} — all sessions revoked`);
+        sendError(res, 401, "Session invalidated: please log in again");
+        return;
+      }
+      sendJson(res, 200, await tokenResponse(db, result.user));
       return;
     }
 

@@ -125,34 +125,61 @@ export class PostgresDb {
     return expiresAt;
   }
 
-  async consumeRefreshToken(refreshToken: string): Promise<AuthUser | null> {
+  async consumeRefreshToken(refreshToken: string): Promise<{ user: AuthUser; compromised: false } | { user: null; compromised: true; userId: string } | null> {
     return this.transaction(async (client) => {
       const tokenHash = hashToken(refreshToken);
-      const result = await client.query<AuthUser & { token_id: string }>(
+
+      // Look up the token regardless of revocation status so we can detect
+      // re-use of an already-rotated token — a reliable signal of token theft.
+      const result = await client.query<AuthUser & { token_id: string; revoked: boolean }>(
         `
-        SELECT rt.id AS token_id, u.id, u.email, u.name
+        SELECT rt.id AS token_id,
+               rt.revoked_at IS NOT NULL AS revoked,
+               u.id, u.email, u.name
         FROM refresh_tokens rt
         JOIN users u ON u.id = rt.user_id
         WHERE rt.token_hash = $1
-          AND rt.revoked_at IS NULL
           AND rt.expires_at > now()
         FOR UPDATE
         `,
         [tokenHash]
       );
 
-      const user = result.rows[0];
-      if (!user) {
+      const row = result.rows[0];
+      if (!row) {
+        // Token not found or already expired — invalid, no special action needed.
         return null;
       }
 
+      if (row.revoked) {
+        // A previously-rotated token was replayed. This means the original
+        // refresh token was stolen and used by a third party after the
+        // legitimate user already rotated it. Revoke ALL active tokens for
+        // this user so both the attacker and the legitimate session are
+        // forced to re-authenticate.
+        await client.query(
+          "UPDATE refresh_tokens SET revoked_at = now() WHERE user_id = $1 AND revoked_at IS NULL",
+          [row.id]
+        );
+        return { user: null, compromised: true, userId: row.id };
+      }
+
+      // Normal rotation: revoke this token and return the user so the caller
+      // can issue a fresh token.
       await client.query(
         "UPDATE refresh_tokens SET revoked_at = now() WHERE id = $1",
-        [user.token_id]
+        [row.token_id]
       );
 
-      return { id: user.id, email: user.email, name: user.name };
+      return { user: { id: row.id, email: row.email, name: row.name }, compromised: false };
     });
+  }
+
+  async revokeAllUserTokens(userId: string): Promise<void> {
+    await this.query(
+      "UPDATE refresh_tokens SET revoked_at = now() WHERE user_id = $1 AND revoked_at IS NULL",
+      [userId]
+    );
   }
 
   async createDocument(userId: string, title: string, initialState: Uint8Array): Promise<DocumentSummary> {

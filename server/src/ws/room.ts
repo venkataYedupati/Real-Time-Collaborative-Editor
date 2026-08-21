@@ -20,11 +20,47 @@ import {
   sendJson
 } from "./protocol.js";
 
+// Token-bucket rate limiter per WebSocket connection.
+// Allows short bursts up to CAPACITY messages, refilling at REFILL_PER_SEC
+// messages per second. When the bucket is empty the connection is closed with
+// code 1008 (Policy Violation) — this is intentional: a well-behaved client
+// never exceeds the limit, so exhaustion always indicates abuse or a bug.
+const WS_RATE_LIMIT_CAPACITY = 60;  // max burst
+const WS_RATE_LIMIT_REFILL_PER_MS = 20 / 1000; // 20 msg/sec sustained
+
+class ConnectionRateLimiter {
+  private tokens: number;
+  private lastRefillMs: number;
+
+  constructor(
+    private readonly capacity: number,
+    private readonly refillPerMs: number
+  ) {
+    this.tokens = capacity;
+    this.lastRefillMs = Date.now();
+  }
+
+  allow(): boolean {
+    const now = Date.now();
+    this.tokens = Math.min(
+      this.capacity,
+      this.tokens + (now - this.lastRefillMs) * this.refillPerMs
+    );
+    this.lastRefillMs = now;
+    if (this.tokens >= 1) {
+      this.tokens -= 1;
+      return true;
+    }
+    return false;
+  }
+}
+
 type ClientConnection = {
   id: string;
   ws: WebSocket;
   user: AuthUser;
   role: DocumentRole;
+  rateLimiter: ConnectionRateLimiter;
 };
 
 function allChangedClients(change: { added: number[]; updated: number[]; removed: number[] }): number[] {
@@ -85,7 +121,8 @@ export class Room {
       id: randomUUID(),
       ws,
       user,
-      role
+      role,
+      rateLimiter: new ConnectionRateLimiter(WS_RATE_LIMIT_CAPACITY, WS_RATE_LIMIT_REFILL_PER_MS)
     };
     this.clients.set(connection.id, connection);
 
@@ -175,6 +212,12 @@ export class Room {
   }
 
   private async handleMessage(connection: ClientConnection, data: RawData): Promise<void> {
+    if (!connection.rateLimiter.allow()) {
+      sendJson(connection.ws, MessageType.Error, { message: "Rate limit exceeded" });
+      connection.ws.close(1008, "Rate limit exceeded");
+      return;
+    }
+
     let message;
     try {
       message = decodeMessage(data);
